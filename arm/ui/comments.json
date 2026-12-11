@@ -32,7 +32,6 @@
   "METADATA_PROVIDER": "# This selects the metadata provider, Each provider has their own ups and downs\n# But a general rule would be \n# OMDB for movies and shows \n# TMDB for movies only\n# You will still need to provide an api key for the provider you have selected",
   "GET_AUDIO_TITLE": "# Set to one of \"none\", \"musicbrainz\", \"freecddb\"\n# if \"musicbrainz\" is used the disc information are asked from musicbrainz.org\n# if \"none\" is used no label is identified",
   "RIP_POSTER": "# Rip DVD Posters from JACKET_P folder\n# Requires FFmpeg",
-  "UNIDENTIFIED_EJECT": "# Auto-eject unidentified discs (blank etc)\n# May want to set this to false on certain (Pioneer slim) drives to prevent the immediate eject\n# issue (https://github.com/automatic-ripping-machine/automatic-ripping-machine/issues/779)",
   "AUTO_EJECT": "# Auto-ejects disks\n# Auto-ejects disks when complete etc\n# Set to false to disable auto-ejection",
   "ABCDE_CONFIG_FILE": "# Location of your ABCDE config file",
   "RAW_PATH": "# Path to raw MakeMKV directory\n# Destination for MakeMKV and source for HandBrake",
@@ -61,6 +60,11 @@
   "DEST_EXT": "# Extension of the final video file",
   "HANDBRAKE_CLI": "# Handbrake binary to call.  These should be the same unless you are doing remote processing.",
   "HANDBRAKE_LOCAL": "# Handbrake binary to call.  These should be the same unless you are doing remote processing.",
+  "FFMPEG_PRE_FILE_ARGS": "# CLI Arguments for FFMPEG that go before the -i input_file. Can be found by doing ffmpeg -h.",
+  "FFMPEG_POST_FILE_ARGS": "# CLI Arguments for FFMPEG that go after the -i input_file. Can be found by doing ffmpeg -h.",
+  "FFMPEG_CLI": "# FFMPEG binary to call. These should be the same unless you are doing remote processing.",
+  "FFMPEG_LOCAL": "# FFMPEG binary to call. These should be the same unless you are doing remote processing.",
+  "USE_FFMPEG": "# Use FFMPEG for transcoding instead of handbreak. Set to true to enable.",
   "MAINFEATURE": "# Have HandBrake transcode the main feature only.  BluRay discs must have RIPMETHOD=\"backup\" for this to work.\n# If MAINFEATURE is true, blurays will be backed up to the HD and then HandBrake will go to work on the backed up\n# files.  \n# This will require libdvdcss2 be installed.\n# NOTE: For the most part, HandBrake correctly identifies the main feature on movie DVD's, although it is not perfect. \n# However, it does not handle tv shows well at all.  This setting is only used when the video is identified as a movie.",
   "HB_ARGS_DVD": "# Additional HandBrake arguments for DVDs.",
   "HB_ARGS_BD": "# Additional Handbrake arguments for Bluray Discs.",
@@ -91,6 +95,6 @@
   "save_remote_images": "Save job images locally ? \n# If True: A.R.M will copy remote images to a local directory and use the update the job to use the local version.",
   "bootstrap_skin": "Bootstrap remote skin \n# You can find all versions available from \n#https://www.bootstrapcdn.com/bootswatch/\n# You will need to refresh the page to see the updated bootstrap skin",
   "language": "What language do you want A.R.M to use ?",
-  "database_limit": "limit the number of jobs to show on each page, over 175 will make things go funky!",
+  "database_limit": "The most jobs a History or Database page can show at once (pages show 20 by default; the History page also has a Per page menu, up to 150). Over 175 will make things go funky!",
   "notify_refresh": "Set the Notification timeout value in milliseconds, values less than 1 second should be avoided."
 }

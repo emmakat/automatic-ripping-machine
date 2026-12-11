@@ -2,16 +2,16 @@
 """Collection of utility functions"""
 import datetime
 import os
-import sys
 import logging
-import logging.handlers
 import subprocess
 import shutil
 import time
 import random
 import re
+from logging import Logger
 from pathlib import Path, PurePath
 from math import ceil
+from urllib.parse import urlunsplit
 
 import bcrypt
 import requests
@@ -21,6 +21,7 @@ import psutil
 from netifaces import interfaces, ifaddresses, AF_INET
 
 import arm.config.config as cfg
+from arm.ripper.ProcessHandler import arm_subprocess
 from arm.ui import db  # needs to be imported before models
 from arm.models.job import Job, JobState
 from arm.models.notifications import Notifications
@@ -30,6 +31,19 @@ from arm.models.system_drives import SystemDrives
 from arm.ripper import apprise_bulk
 
 NOTIFY_TITLE = "ARM notification"
+
+
+class RipperException(Exception):
+    pass
+
+
+class DriveEmptyException(RipperException):
+    """
+    The drive has no disc (tray open or empty), so there is nothing to rip.
+
+    Opening or ejecting a tray also fires the udev "change" event that starts
+    ARM, so this is a normal exit, not an error.
+    """
 
 
 def notify(job, title: str, body: str):
@@ -84,11 +98,19 @@ def notify(job, title: str, body: str):
 def bash_notify(cfg, title, body):
     # bash notifications use subprocess instead of apprise.
     if cfg['BASH_SCRIPT'] != "":
-        try:
-            subprocess.run(["/usr/bin/bash", cfg['BASH_SCRIPT'], title, body])
-            logging.debug("Sent bash notification successful")
-        except Exception as error:  # noqa: E722
-            logging.error(f"Failed sending notification via bash. Continuing  processing...{error}")
+        arm_subprocess(["/usr/bin/env", "bash", cfg['BASH_SCRIPT'], title, body])
+
+
+def ui_address(port=None):
+    """
+    The ARM UI address used in notifications: UI_BASE_URL when set, else http://<ip>:<port>.
+    The settings-page test notification uses the same address (#1769).
+    """
+    base = str(cfg.arm_config.get("UI_BASE_URL") or "").strip()
+    if base:
+        return base.rstrip("/")
+    # ARM's own web server listens on plain HTTP; UI_BASE_URL is how a TLS proxy address is given.
+    return urlunsplit(("http", f"{check_ip()}:{port or cfg.arm_config['WEBSERVER_PORT']}", "", "", ""))
 
 
 def notify_entry(job):
@@ -103,10 +125,7 @@ def notify_entry(job):
                                  f"{job.disctype} at {datetime.datetime.now()}")
     database_adder(notification)
     if job.disctype in ["dvd", "bluray"]:
-        if cfg.arm_config["UI_BASE_URL"] == "":
-            display_address = (f"http://{check_ip()}:{job.config.WEBSERVER_PORT}")
-        else:
-            display_address = str(cfg.arm_config["UI_BASE_URL"])
+        display_address = ui_address(job.config.WEBSERVER_PORT)
         # Send the notifications
         notify(job, NOTIFY_TITLE,
                f"Found disc: {job.title}. Disc type is {job.disctype}. Main Feature is {job.config.MAINFEATURE}."
@@ -116,10 +135,7 @@ def notify_entry(job):
     elif job.disctype == "data":
         notify(job, NOTIFY_TITLE, "Found data disc.  Copying data.")
     else:
-        notify(job, NOTIFY_TITLE, "Could not identify disc.  Exiting.")
-        args = {"status": JobState.FAILURE.value, "errors": "Could not identify disc."}
-        database_updater(args, job)
-        sys.exit()
+        raise RipperException("Could not determine disc type")
 
 
 def sleep_check_process(process_str, max_processes, sleep=(20, 120, 10)):
@@ -139,8 +155,12 @@ def sleep_check_process(process_str, max_processes, sleep=(20, 120, 10)):
     loop_count = max_processes + 1
     logging.info(f"Starting sleep check of {process_str}")
     while loop_count >= max_processes:
-        # Maybe send a notification that jobs are waiting ?
-        loop_count = sum(1 for proc in psutil.process_iter() if proc.name() == process_str)
+        # The process might disappear during loops, so we need to query the
+        # name upfront.
+        loop_count = sum(
+            1 for proc in psutil.process_iter(['name'])
+            if proc.info.get('name') == process_str
+        )
         if max_processes > loop_count:
             break
         # Try to make each check at different times
@@ -193,15 +213,14 @@ def move_files(base_path, filename, job, is_main_feature=False):
     :param str filename: name of file to be moved\n
     :param job: instance of Job class\n
     :param bool is_main_feature: if current is main feature move to main dir
-    :return str: Full movie path
+    :return bool: False if the file could not be moved
     """
     video_title = fix_job_title(job)
     logging.debug(f"Arguments: {base_path} : {filename} : "
                   f"{job.hasnicetitle} : {video_title} : {is_main_feature}")
-    # If filename is blank skip and return
-    if filename == "":
-        logging.info(f"{filename} is empty... Skipping")
-        return None
+    if not filename or not filename.strip():
+        logging.error("Cannot move a ripped track without a filename; keeping source files")
+        return False
 
     movie_path = job.path
     logging.info(f"Moving {job.video_type} {filename} to {movie_path}")
@@ -212,14 +231,102 @@ def move_files(base_path, filename, job, is_main_feature=False):
     if is_main_feature:
         movie_file = os.path.join(movie_path, video_title + "." + job.config.DEST_EXT)
         logging.info(f"Track is the Main Title.  Moving '{os.path.join(base_path, filename)}' to {movie_file}")
-        move_files_main(os.path.join(base_path, filename), movie_file, movie_path)
+        return move_files_main(os.path.join(base_path, filename), movie_file, movie_path)
     else:
         # Don't make the extra's path unless we need it
         make_dir(extras_path)
         logging.info(f"Moving '{os.path.join(base_path, filename)}' to {extras_path}")
         # This also handles series - But it doesn't use the extras folder
-        move_files_main(os.path.join(base_path, filename), os.path.join(extras_path, filename), extras_path)
-    return movie_path
+        return move_files_main(os.path.join(base_path, filename), os.path.join(extras_path, filename), extras_path)
+
+
+def _calculate_filename_similarity(expected_base, actual_base):
+    """
+    Calculate similarity score between two filenames.
+
+    :param str expected_base: Expected filename without extension
+    :param str actual_base: Actual filename without extension
+    :return int: Similarity score
+    """
+    score = 0
+    min_len = min(len(expected_base), len(actual_base))
+
+    # Count matching characters from the start
+    for i in range(min_len):
+        if expected_base[i] == actual_base[i]:
+            score += 1
+        else:
+            break
+
+    # Count matching characters from the end
+    for i in range(1, min_len + 1):
+        if expected_base[-i] == actual_base[-i]:
+            score += 1
+        else:
+            break
+
+    # Bonus for similar length
+    length_diff = abs(len(expected_base) - len(actual_base))
+    if length_diff <= 2:  # Within 2 characters difference
+        score += (3 - length_diff) * 2
+
+    return score
+
+
+def find_matching_file(expected_file):
+    """
+    Find a file that matches the expected filename, handling minor naming discrepancies.
+    This is particularly useful for MKV files transcoded by HandBrake where the output
+    filename may differ slightly from what's stored in the database.
+
+    :param str expected_file: The full path to the expected file
+    :return str: The actual file path if found, or the original expected_file if no match
+    """
+    if os.path.isfile(expected_file):
+        return expected_file
+
+    directory = os.path.dirname(expected_file)
+    expected_filename = os.path.basename(expected_file)
+
+    if not os.path.isdir(directory):
+        return expected_file
+
+    expected_base, expected_ext = os.path.splitext(expected_filename)
+
+    # Get candidate files with same extension
+    try:
+        files_in_dir = [f for f in os.listdir(directory) if os.path.isfile(os.path.join(directory, f))]
+    except OSError:
+        return expected_file
+
+    candidate_files = []
+    for file in files_in_dir:
+        base, ext = os.path.splitext(file)
+        if ext.lower() == expected_ext.lower():
+            candidate_files.append((file, base))
+
+    if not candidate_files:
+        return expected_file
+
+    # Find best match
+    best_match = None
+    best_score = 0
+
+    for file, base in candidate_files:
+        score = _calculate_filename_similarity(expected_base, base)
+        if score > best_score:
+            best_score = score
+            best_match = file
+
+    # Use match if similar enough (at least 80% of expected length matched)
+    min_score = len(expected_base) * 0.8
+    if best_match and best_score >= min_score:
+        actual_file = os.path.join(directory, best_match)
+        if actual_file != expected_file:
+            logging.info(f"Found similar file '{best_match}' for expected '{expected_filename}' (score: {best_score})")
+        return actual_file
+
+    return expected_file
 
 
 def move_files_main(old_file, new_file, base_path):
@@ -228,15 +335,22 @@ def move_files_main(old_file, new_file, base_path):
     :param str old_file: The file to be moved - must include full path
     :param str new_file: Final destination of file - must include full path
     :param str base_path: The base path of the new file - used for logging
-    :return: None
+    :return bool: True if the file was moved to new_file
     """
-    if not os.path.isfile(new_file):
+    # A directory would make shutil.move nest the source, and a broken link can be overwritten.
+    # Every existing directory entry is a collision, regardless of its target or type.
+    if not os.path.lexists(new_file):
+        # Try to find the file, handling minor naming discrepancies
+        actual_old_file = find_matching_file(old_file)
+
         try:
-            shutil.move(old_file, new_file)
+            shutil.move(actual_old_file, new_file)
+            return True
         except Exception as error:
-            logging.error(f"Unable to move '{old_file}' to '{base_path}' - Error: {error}")
+            logging.error(f"Unable to move '{actual_old_file}' to '{base_path}' - Error: {error}")
     else:
-        logging.info(f"File: {new_file} already exists.  Not moving.")
+        logging.error(f"File: {new_file} already exists.  Not moving.")
+    return False
 
 
 def move_movie_poster(final_directory, hb_out_path):
@@ -294,23 +408,26 @@ def delete_raw_files(dir_list):
 #  ############## End of post processing functions
 
 
-def make_dir(path):
+def make_dir(path: str, exist_ok: bool = True) -> bool:
     """
     Make a directory\n
     :param path: Path to directory
-    :return: True if successful, false if the directory already exists
+    :param exist_ok: If ``True``, simply returns ``False`` in case the
+        directory exists. If ``False``, raises a ``RipperException`` in that case.
+    :return: ``True`` if the directory was created, ``False`` if it already existed
+    :raises: ``RipperException``
     """
-    if not os.path.exists(path):
-        logging.debug(f"Creating directory: {path}")
-        try:
-            os.makedirs(path)
-            return True
-        except OSError as error:
-            err = f"Couldn't create a directory at path: {path} Probably a permissions error.  Exiting"
-            logging.error(err)
-            raise OSError from error
-    else:
-        return False
+    try:
+        os.makedirs(path)
+        logging.debug(f"Created directory: {path}")
+        return True
+    except FileExistsError as err:
+        if exist_ok:
+            return False
+        else:
+            raise RipperException(f"Folder exists: {path}") from err
+    except OSError as err:
+        raise RipperException(f"Could not create folder: {path}") from err
 
 
 def find_file(filename, search_path):
@@ -399,13 +516,14 @@ def rip_data(job):
         random_time = str(round(time.time() * 100))
         raw_path = os.path.join(job.config.RAW_PATH, str(job.label) + "_" + random_time)
         final_file_name = f"{job.label}_{random_time}"
-        if (make_dir(raw_path)) is False:
-            logging.info(f"Could not create data directory: {raw_path}  Exiting ARM. ")
-            args = {"status": JobState.FAILURE.value, "errors": "Couldn't create data directory"}
-            database_updater(args, job)
-            sys.exit()
+        make_dir(raw_path, False)
 
     final_path = os.path.join(final_path, final_file_name)
+    full_final_file = os.path.join(final_path, f"{str(job.label)}.iso")
+    if os.path.isfile(full_final_file):
+        # A disc with the same label was ripped before - use a new folder rather than skip the move
+        final_path = f"{final_path}_{round(time.time() * 100)}"
+        full_final_file = os.path.join(final_path, f"{str(job.label)}.iso")
     incomplete_filename = os.path.join(raw_path, str(job.label) + ".part")
     make_dir(final_path)
     logging.info(f"Ripping data disc to: {incomplete_filename}")
@@ -415,9 +533,13 @@ def rip_data(job):
     logging.debug(f"Sending command: {cmd}")
     try:
         subprocess.check_output(cmd, shell=True).decode("utf-8")
-        full_final_file = os.path.join(final_path, f"{str(job.label)}.iso")
         logging.info(f"Moving data-disc from '{incomplete_filename}' to '{full_final_file}'")
-        move_files_main(incomplete_filename, full_final_file, final_path)
+        if not move_files_main(incomplete_filename, full_final_file, final_path):
+            # Don't remove raw_path below, the image there is the only copy
+            err = f"Data image could not be moved to '{full_final_file}'. It was kept at '{incomplete_filename}'"
+            logging.error(err)
+            database_updater({"status": JobState.FAILURE.value, "errors": err}, job)
+            return False
         logging.info("Data rip call successful")
         success = True
     except subprocess.CalledProcessError as dd_error:
@@ -485,7 +607,8 @@ def try_add_default_user():
         logging.error(error)
 
 
-def put_track(job, t_no, seconds, aspect, fps, mainfeature, source, filename=""):
+def put_track(job, t_no, seconds, aspect, fps, mainfeature, source, filename="",
+              chapters=0, filesize=0):
     """
     Put data into a track instance.\n
     Having this here saves importing the models file everywhere\n
@@ -498,56 +621,55 @@ def put_track(job, t_no, seconds, aspect, fps, mainfeature, source, filename="")
     :param bool mainfeature: If the file is identified as the mainfeature
     :param str source: Source of information (HandBrake, MakeMKV, abcde)
     :param str filename: filename of track
+    :param int chapters: number of chapters in track
+    :param int filesize: size of track in bytes
     """
 
+    # t_no is a label, not necessarily numeric (MusicBrainz "A1"; #1846): never int() it.
     logging.debug(
-        f"Track #{int(t_no):02} Length: {seconds: >4} fps: {float(fps):2.3f} "
-        f"aspect: {aspect: >4} Mainfeature: {mainfeature} Source: {source}")
+        f"Track #{str(t_no):>2} Length: {seconds: >4} fps: {float(fps):2.3f} "
+        f"aspect: {aspect: >4} Mainfeature: {mainfeature} Source: {source} "
+        f"Chapters: {chapters} Filesize: {filesize}")
 
     job_track = Track(
         job_id=job.job_id,
-        track_number=t_no,
+        track_number=str(t_no),
         length=seconds,
         aspect_ratio=aspect,
         fps=fps,
         main_feature=mainfeature,
         source=source,
         basename=job.title,
-        filename=filename
+        filename=filename,
+        chapters=chapters,
+        filesize=filesize
     )
     job_track.ripped = (seconds > int(job.config.MINLENGTH))
     database_adder(job_track)
 
 
-def arm_setup(arm_log):
+def arm_setup(arm_log: Logger) -> None:
     """
     Setup arm - Create all the directories we need for arm to run
     check that folders are writeable, and the db file is writeable
-    logging doesn't work here, need to write to empty.log or error.log ?\n
-    :arguments: None
-    :return: None
     """
-    arm_directories = [cfg.arm_config['RAW_PATH'], cfg.arm_config['TRANSCODE_PATH'],
-                       cfg.arm_config['COMPLETED_PATH'], cfg.arm_config['LOGPATH']]
-    try:
-        # Check db file is writeable
-        if not os.access(cfg.arm_config['DBFILE'], os.W_OK):
-            arm_log.error(f"Cant write to database file! Permission ERROR: {cfg.arm_config['DBFILE']} - ARM Will Fail!")
-            raise IOError
-        # Check directories for read/write permission -> create if they don't exist
-        for folder in arm_directories:
-            if not os.access(folder, os.R_OK):
-                # don't raise as we may be able to create
-                arm_log.error(f"Cant read from folder, Permission ERROR: {folder} - ARM Will Fail!")
-            if not os.access(folder, os.W_OK):
-                arm_log.error(f"Cant write to folder, Permission ERROR: {folder} - ARM Will Fail!")
-                raise IOError
-            if make_dir(folder):
-                arm_log.error(f"Cant create folder: {folder} - ARM Will Fail!")
-                raise IOError
-    except IOError as error:
-        arm_log.error(f"A fatal error has occurred. "
-                      f"Cant find/create the folders set in arm.yaml - Error:{error} - ARM Will Fail!")
+    arm_directories = (
+        cfg.arm_config['RAW_PATH'],
+        cfg.arm_config['TRANSCODE_PATH'],
+        cfg.arm_config['COMPLETED_PATH'],
+        cfg.arm_config['LOGPATH'],
+        os.path.join(cfg.arm_config['LOGPATH'], "progress"),
+    )
+    # Check if DB file is writeable
+    if not os.access(cfg.arm_config['DBFILE'], os.W_OK):
+        arm_log.critical(f"Can't write to database file: {cfg.arm_config['DBFILE']}")
+    # Check directories for read/write permission -> create if they don't exist
+    for folder in arm_directories:
+        os.makedirs(folder, exist_ok=True)
+        if not os.access(folder, os.R_OK):
+            arm_log.error(f"Can't read from folder: {folder}")
+        if not os.access(folder, os.W_OK):
+            arm_log.critical(f"Can't write to folder: {folder}")
 
 
 def database_updater(args, job, wait_time=90):
@@ -573,6 +695,8 @@ def database_updater(args, job, wait_time=90):
     for i in range(wait_time):  # give up after the users wait period in seconds
         try:
             db.session.commit()
+            logging.debug("successfully written to the database")
+            return True
         except Exception as error:
             if "locked" in str(error):
                 time.sleep(1)
@@ -580,8 +704,8 @@ def database_updater(args, job, wait_time=90):
             else:
                 logging.debug(f"Error: {error}")
                 raise RuntimeError(str(error)) from error
-    logging.debug("successfully written to the database")
-    return True
+    logging.error(f"database is locked after {wait_time}s; update was not committed")
+    return False
 
 
 def database_adder(obj_class):
@@ -596,7 +720,8 @@ def database_adder(obj_class):
             logging.debug(f"Trying to add {type(obj_class).__name__}")
             db.session.add(obj_class)
             db.session.commit()
-            break
+            logging.debug(f"successfully written {type(obj_class).__name__} to the database")
+            return True
         except Exception as error:
             if "locked" in str(error):
                 time.sleep(1)
@@ -604,8 +729,8 @@ def database_adder(obj_class):
             else:
                 logging.error(f"Error: {error}")
                 raise RuntimeError(str(error)) from error
-    logging.debug(f"successfully written {type(obj_class).__name__} to the database")
-    return True
+    logging.error(f"database is locked after 90s; {type(obj_class).__name__} was not added")
+    return False
 
 
 def clean_old_jobs():
@@ -684,16 +809,16 @@ def duplicate_run_check(dev_path):
         logging.info(f"Device {dev_path}: Job ({job.job_id}) status '{job.status}'")
     # check for running jobs by associated drive.
     drive = SystemDrives.query.filter_by(mount=dev_path).first()
-    if not drive.processing:
-        return  # drive is not processing, so we are safe to start another run.
+    if drive is None or not drive.processing:
+        return  # unknown or idle drive is safe to start another run.
     job = drive.job_current
     logging.critical(f'Drive {dev_path} has an active Job ({job.job_id}): {job.status}.')
     # log time
     job_time = ceil(job.run_time // 60)
-    logging.info("Job was started {job_time}min ago.")
+    logging.info(f"Job was started {job_time}min ago.")
     if (job_time) < 3:
         logging.info("Job was started less than 3min ago.")
-    sys.exit(1)
+    raise RipperException(f"Job already running on {dev_path}")
 
 
 def save_disc_poster(final_directory, job):
@@ -731,25 +856,14 @@ def check_for_dupe_folder(have_dupes, hb_out_path, job):
         logging.debug(f"Value of have_dupes: {have_dupes}")
         if cfg.arm_config["ALLOW_DUPLICATES"] or not have_dupes:
             hb_out_path = hb_out_path + "_" + job.stage
-            if not (make_dir(hb_out_path)):
-                # We failed to make a random directory, most likely a permission issue
-                logging.exception(
-                    "A fatal error has occurred and ARM is exiting.  "
-                    "Couldn't create filesystem. Possible permission error")
-                notify(job, NOTIFY_TITLE,
-                       f"ARM encountered a fatal error processing {job.title}."
-                       f" Couldn't create filesystem. Possible permission error. ")
-                database_updater({'status': JobState.FAILURE.value, 'errors': 'Creating folder failed'}, job)
-                sys.exit()
+            make_dir(hb_out_path, False)
         else:
             # We aren't allowed to rip dupes, notify and exit
             logging.info("Duplicate rips are disabled.")
             notify(job, NOTIFY_TITLE, f"ARM Detected a duplicate disc. For {job.title}. "
                                       f"Duplicate rips are disabled. "
                                       f"You can re-enable them from your config file. ")
-            job.eject()
-            database_updater({'status': JobState.FAILURE.value, 'errors': 'Duplicate rips are disabled'}, job)
-            sys.exit()
+            raise RipperException("Duplicate rips are disabled")
     logging.info(f"Final Output directory \"{hb_out_path}\"")
     return hb_out_path
 
