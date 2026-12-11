@@ -91,3 +91,17 @@ If you would like a services added to ARM that is not yet listed here, please op
   - XMPP
   - Webex teams
   - Zilup
+
+## Service Specific Configurations
+
+### **Gotify**
+
+The Gotify settings expect a server address in one of the following formats:
+
+```
+gotifys://[GOTIFY-ADDRESS]
+gotify://[GOTIFY-ADDRESS]
+```
+
+- Use **gotifys** if your Gotify server is configured with SSL/TLS (**secure connection**).
+- Use **gotify** if your Gotify server is **not** configured with SSL/TLS (**insecure connection**).
