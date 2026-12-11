@@ -2,14 +2,17 @@
 Basic json api for access to A.R.M UI
 Also used to connect to both omdb and tmdb
 """
+import contextlib
 import os
 import subprocess
 import re
 import html
+from collections import deque
 from pathlib import Path
 import datetime
 import psutil
 from flask import request
+from time import time, strftime, gmtime
 
 import arm.config.config as cfg
 from arm.models.config import Config
@@ -104,6 +107,22 @@ def percentage(part, whole):
     return percent
 
 
+def find_last_regex_match(pattern, iterable):
+    """
+    Find the last matching regex pattern in a given iterable
+    """
+    regex = re.compile(pattern)
+    if isinstance(iterable, (list, tuple, str)):
+        reversed_iterable = reversed(iterable)
+    else:
+        reversed_iterable = reversed(list(iterable))
+    for item in reversed_iterable:
+        retval = regex.search(item)
+        if retval:
+            return retval
+    return None
+
+
 def process_makemkv_logfile(job, job_results):
     """
     Process the logfile and find current status and job progress percent\n
@@ -111,12 +130,14 @@ def process_makemkv_logfile(job, job_results):
     """
     job_progress_status = None
     job_stage_index = None
-    progress_log = os.path.join(job.config.LOGPATH, 'progress', str(job.job_id)) + '.log'
-    lines = read_log_line(progress_log)
+    batch_log_path = os.path.join(cfg.arm_config['LOGPATH'], 'progress', str(job.job_id)) + '.log.batchinfo'
+    lines = read_log_line(os.path.join(cfg.arm_config['LOGPATH'], 'progress', str(job.job_id)) + '.log')
+    batch_index = read_log_line(batch_log_path)
     # Correctly get last entry for progress bar
-    for line in lines:
-        job_progress_status = re.search(r"PRGV:(\d{3,}),(\d+),(\d{3,})", str(line))
-        job_stage_index = re.search(r"PRGC:\d+,(\d+),\"([\w -]{2,})\"", str(line))
+
+    job_progress_status = find_last_regex_match(r"PRGV:(\d{3,}),(\d+),(\d{3,})", lines)
+    job_stage_index = find_last_regex_match(r"PRGC:(\d+),(\d+),\"([\w -]{2,})\"", lines)
+    job_batch_info = find_last_regex_match(r"BINF:(\d{10}),(\d+),(\d+),(\d+)", batch_index)
 
     if job_progress_status is not None:
         app.logger.debug(f"job_progress_status: {job_progress_status}")
@@ -124,26 +145,63 @@ def process_makemkv_logfile(job, job_results):
             f"{percentage(job_progress_status.group(1), job_progress_status.group(3)):.2f}"
         job.progress_round = percentage(job_progress_status.group(1),
                                         job_progress_status.group(3))
+        # The ETA calc needs the batch-info (BINF) file, but that file is only
+        # written further down, in the `job_stage_index` block. On the first
+        # poll for a job it does not exist yet, so `job_batch_info` is None and
+        # `job_batch_info.group(1)` raises
+        # "'NoneType' object has no attribute 'group'", which 500s the whole
+        # /json endpoint and leaves the Active Rips card blank. Because the
+        # crash happens *before* the code that creates the BINF file, it never
+        # bootstraps and stays broken for the entire rip. Guard it (and the
+        # divide-by-zero when progress is still 0) and report an Unknown ETA
+        # until the batch info is available.
+        if job_batch_info is not None and float(job.progress) > 0:
+            job_start_time = int(job_batch_info.group(1))
+            current_time = int(time())
+            elapsed_time = current_time - job_start_time
+            total_time = int((elapsed_time * 100) / float(job.progress))
+            time_remaining = total_time - elapsed_time
+            app.logger.debug(f"ETA values for job {job.job_id}: Elapsed seconds: {elapsed_time}, "
+                             f"Percent: {job.progress}, "
+                             f"Projected time: {total_time}, "
+                             f"Time remaining: {time_remaining}"
+                             )
+            job.eta = strftime("%Hh%Mm%Ss", gmtime(time_remaining))
+        else:
+            job.eta = "Unknown"
     else:
         app.logger.debug(f"Job [{job.job_id}] MakeMKV status not defined - setting progress to 0%")
         job.progress = job.progress_round = job_results['progress'] = 0
+        job.eta = "Unknown"
 
     if job_stage_index is not None:
         try:
-            current_index = f"{(int(job_stage_index.group(1)) + 1)}/{job.no_of_titles} - {job_stage_index.group(2)}"
+            if job_batch_info.group(4) != job_stage_index.group(1):
+                app.logger.debug(f"Appending new batch position info for job {job.job_id}: "
+                                 f"BINF:{int(time())},"
+                                 f"{job_batch_info.group(2)},"
+                                 f"{job_batch_info.group(3)},"
+                                 f"{job_stage_index.group(1)}"
+                                 )
+                with open(batch_log_path, 'a') as f:
+                    f.write(f"\nBINF:{int(time())},"
+                            f"{job_batch_info.group(2)},"
+                            f"{job_batch_info.group(3)},"
+                            f"{job_stage_index.group(1)}"
+                            )
+            app.logger.debug(f"job_stage_index: {job_stage_index}")
+            current_index = f"Track {job_batch_info.group(2)}/{job_batch_info.group(3)}<br>{job_stage_index.group(3)}"
             job.stage = job_results['stage'] = current_index
             db.session.commit()
         except Exception as error:
             job.stage = f"Unknown -  {error}"
-
-    job.eta = "Unknown"
 
     return job_results
 
 
 def process_handbrake_logfile(logfile, job, job_results):
     """
-    process a logfile looking for HandBrake progress
+    process a logfile looking for HandBrake or FFMPEG progress
     :param logfile: the logfile for parsing
     :param job: the Job class
     :param job_results: the {} of
@@ -151,23 +209,41 @@ def process_handbrake_logfile(logfile, job, job_results):
     """
     job_status = None
     job_status_index = None
+    ffmpeg_job_status = None
     lines = read_log_line(logfile)
     for line in lines:
-        # This correctly get the very last ETA and %
-        job_status = re.search(r"Encoding: task (\d of \d), (\d{1,3}\.\d{2}) %.{0,40}"
-                               r"ETA ([\dhms]*?)\)(?!\\rEncod)", str(line))
-        job_status_index = re.search(r"Processing track #(\d{1,2}) of (\d{1,2})"
-                                     r"(?!.*Processing track #)", str(line))
+        # This correctly get the very last ETA and % for HandBrake
+        hb_search = re.search(r"Encoding: task (\d of \d), (\d{1,3}\.\d{2}) %.*?"
+                              r"\((\d+\.\d+) fps, avg (\d+\.\d+) fps, ETA ([\dhms]*?)\)(?!\\rEncod)", str(line))
+        if hb_search:
+            job_status = hb_search
+
+        hb_index_search = re.search(r"Processing track #(\d{1,2}) of (\d{1,2})"
+                                    r"(?!.*Processing track #)", str(line))
+        if hb_index_search:
+            job_status_index = hb_index_search
+
+        # Check for FFMPEG status
+        ffmpeg_search = re.search(r"ARM: .* - (\d{1,3}\.\d{2})%", str(line))
+        if ffmpeg_search:
+            ffmpeg_job_status = ffmpeg_search
 
     # Check ARM can read the Handbrake library and get a status
     if job_status is not None:
         app.logger.debug(job_status.group())
         job.stage = job_status.group(1)
         job.progress = job_status.group(2)
-        job.eta = job_status.group(3)
+        job.cur_fps = job_status.group(3)
+        job.avg_fps = job_status.group(4)
+        job.eta = job_status.group(5)
+        job.progress_round = int(float(job.progress))
+    elif ffmpeg_job_status is not None:
+        job.stage = "Transcoding"
+        job.progress = ffmpeg_job_status.group(1)
+        job.eta = "Unknown"
         job.progress_round = int(float(job.progress))
     else:
-        app.logger.debug(f"Job [{job.job_id}] handbrake status not defined - setting progress to 0%")
+        app.logger.debug(f"Job [{job.job_id}] handbrake/ffmpeg status not defined - setting progress to 0%")
         job.stage = "Unknown"
         job.progress = job.progress_round = 0
         job.eta = "Unknown"
@@ -175,6 +251,8 @@ def process_handbrake_logfile(logfile, job, job_results):
     job_results['stage'] = job.stage
     job_results['progress'] = job.progress
     job_results['eta'] = job.eta
+    job_results['cur_fps'] = getattr(job, 'cur_fps', 0)
+    job_results['avg_fps'] = getattr(job, 'avg_fps', 0)
     job_results['progress_round'] = int(float(job_results['progress']))
 
     if job_status_index:
@@ -232,18 +310,18 @@ def calc_process_time(starttime, cur_iter, max_iter):
     return f"{str(test).split('.', maxsplit=1)[0]} - @{finish_time.strftime('%H:%M:%S')}"
 
 
-def read_log_line(log_file):
+def read_log_line(log_file: os.PathLike):
     """
-    Try to catch if the logfile gets delete before the job is finished\n
-    :param log_file:
-    :return:
+    :param log_file: path to log file
+    :return: the last 20 lines of the file at ``log_file``
     """
     try:
-        line = subprocess.check_output(['tail', '-n', '20', log_file]).splitlines()
-    except subprocess.CalledProcessError:
+        with open(log_file, encoding="utf8", errors="ignore") as read_log_file:
+            lines = deque(read_log_file, maxlen=100)
+    except OSError:
         app.logger.debug(f"Error while reading {log_file}, unable to calculate ETA")
-        line = ["", ""]
-    return line
+        lines = ["", ""]
+    return lines
 
 
 def read_all_log_lines(log_file):
@@ -262,24 +340,20 @@ def search(search_query):
     safe_search = f"%{safe_search}%"
     app.logger.debug('-' * 30)
 
-    # app.logger.debug("search - q=" + str(search))
     posts = db.session.query(Job).filter(Job.title.like(safe_search)).all()
-    # app.logger.debug("search - posts=" + str(posts))
     search_results = {}
     i = 0
-    for jobs in posts:
-        # app.logger.debug("job obj = " + str(p.get_d()))
+    for job in posts:
         search_results[i] = {}
         try:
-            search_results[i]['config'] = jobs.config.get_d()
+            search_results[i]['config'] = job.config.get_d()
         except AttributeError:
             search_results[i]['config'] = "config not found"
             app.logger.debug("couldn't get config")
 
-        for key, value in iter(jobs.get_d().items()):
+        for key, value in iter(job.get_d().items()):
             if key != "config":
                 search_results[i][str(key)] = str(value)
-            # app.logger.debug(str(key) + "= " + str(value))
         i += 1
     return {'success': True, 'mode': 'search', 'results': search_results}
 
@@ -415,35 +489,65 @@ def abandon_job(job_id):
         db.session.commit()
         return json_return
 
+    # Kill the process id
+    job = Job.query.get(int(job_id))
+    job.status = JobState.FAILURE.value
     try:
-        job = Job.query.get(int(job_id))
-        job.status = JobState.FAILURE.value
-        job_process = psutil.Process(job.pid)
-        job_process.terminate()  # or p.kill()
-        notification = Notifications(f"Job: {job_id} was Abandoned!",
-                                     f'Job with id: {job_id} was successfully abandoned. No files were deleted!')
-        db.session.add(notification)
-        db.session.commit()
+        terminate_process(job.pid)
+    except Exception as err:
+        db.session.rollback()
+        json_return["Error"] = str(err)
+        json_return['success'] = False
+        title = f"Job ERROR: {job.pid} couldn't be abandoned."
+        message = json_return['Error']
+        app.logger.debug(f"{title} - Reverting db changes - {message}")
+        notification = Notifications(title, message)
+    else:
+        job.eject()  # only release/eject the job if the process got killed.
         json_return['success'] = True
-        app.logger.debug(f"Job {job_id} was abandoned successfully")
-        job.eject()
-    except psutil.NoSuchProcess:
-        db.session.rollback()
-        json_return['Error'] = f"Couldn't find job.pid - {job.pid}! Reverting db changes."
-        app.logger.debug(f"Couldn't find job.pid - {job.pid}! Reverting db changes.")
-    except psutil.AccessDenied:
-        db.session.rollback()
-        json_return['Error'] = f"Access denied abandoning job: {job.pid}! Reverting db changes."
-        app.logger.debug(f"Access denied abandoning job: {job.pid}! Reverting db changes.")
-    except Exception as error:
-        db.session.rollback()
-        app.logger.debug(f"Job {job_id} couldn't be abandoned. - {error}")
-        json_return["Error"] = str(error)
-    if 'Error' in json_return:
-        notification = Notifications(f"Job ERROR: {job_id} couldn't be abandoned", json_return["Error"])
-        db.session.add(notification)
-        db.session.commit()
+        title = f"Job: {job.pid} was Abandoned!"
+        message = f'Job with id: {job.pid} was successfully abandoned. No files were deleted!'
+        notification = Notifications(title, message)
+    db.session.add(notification)
+    db.session.commit()
     return json_return
+
+
+def terminate_process(pid, timeout=5):
+    """
+    Terminates the process associated with a given pid, and all of its children.
+    HandBrakeCLI, makemkvcon and ffmpeg run as children of the ripper, so they
+    have to be stopped as well or they keep running after the job is abandoned.
+    :param pid: Process ID (int)
+    :param timeout: Seconds to wait after SIGTERM before killing survivors
+    :raises: ValueError if access is denied
+    """
+    if pid is None:
+        message = "PID not found for job."
+        app.logger.warning(message)
+        return
+    try:
+        job_process = psutil.Process(pid)
+        # Collect the children before the parent dies, they get re-parented after that
+        processes = job_process.children(recursive=True) + [job_process]
+        for process in processes:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                process.terminate()
+        _, alive = psutil.wait_procs(processes, timeout=timeout)
+        for process in alive:
+            app.logger.warning(f"Process {process.pid} did not exit after SIGTERM, killing it.")
+            with contextlib.suppress(psutil.NoSuchProcess):
+                process.kill()
+    except psutil.NoSuchProcess:
+        message = f"Process id {pid} was not found. Job has already been terminated."
+        app.logger.warning(message)
+        # No raise here. No process is a terminated process.
+    except psutil.AccessDenied as err:
+        message = f"Access denied abandoning job: {pid}!"
+        app.logger.error(message)
+        raise ValueError(message) from err
+    else:
+        app.logger.debug(f"Job with PID {pid} was terminated.")
 
 
 def change_job_params(config_id):

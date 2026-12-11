@@ -6,6 +6,7 @@
    - **Docker**
        - [Pull prebuilt image](docker)
        - [Build from Dockerfile](Building-ARM-docker-image-from-source)
+       - [Podman prebuilt image](Podman-prebuilt-image)
 
    - **Manual Install**
      - See Alternate Installations
@@ -34,14 +35,16 @@
       - [.abcde.conf](Config-abcde.conf)
       - [Skins for ARM ui](Config-ui-skins)
       - [MakeMKV](MakeMKV-Info)
+      - [FFmpeg Alternative Transcoder](ffmpeg.md)
      
    - **Alternate Installations**
      - [Ubuntu](Alternate-Install-Ubuntu)
      - ~~[Ubuntu 20.04 (install script)](Ubuntu-20.04-Automatic-Installation)~~ (Run the Debian script)
+     - [Ubuntu 25.04](Ubuntu-25.04-Install)
      - [Debian](Alternate-Install-Debian)
      - [Open Media Vault](Alternate-Install-OMV)
      - [TrueNAS](Alternate-Install-TrueNAS)
-
+     - [macOS with UTM (Docker)](Alternate-Install-macOS-UTM)
 
 **Hardware Configuration**
    - [Adding Intel QSV Support](Hardware-Transcode-Intel-QSV)
